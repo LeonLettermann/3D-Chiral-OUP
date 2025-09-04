@@ -1,4 +1,4 @@
-name: Jax25COUP
+name: JaxCOUP
 channels:
   - conda-forge
   - defaults
