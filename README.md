@@ -54,7 +54,7 @@ cd 3D-Chiral-OUP
 2. Create and activate the conda environment:
 ```bash
 conda env create -f environment.yml
-conda activate Jax25COUP
+conda activate JaxCOUP
 ```
 
 ### Key Dependencies
