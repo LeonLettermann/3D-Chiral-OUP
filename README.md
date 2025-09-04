@@ -31,10 +31,10 @@ Our model addresses the case where internal force-generation processes have fini
 ├── README.md                 # This file
 ├── LICENSE                   # MIT License
 ├── environment.yml           # Conda environment specification
-├── Examples.ipynb           # Jupyter notebook with usage examples
-├── SimulationFunctions.py   # Core simulation functions
-├── TheoreticalResults.py    # Analytical solution implementations
-└── .git/                    # Git repository data
+├── Examples.ipynb            # Jupyter notebook with usage examples
+├── SimulationFunctions.py    # Core simulation functions
+├── TheoreticalResults.py     # Analytical solution implementations
+└── .git/                     # Git repository data
 ```
 
 ## Installation
@@ -56,6 +56,7 @@ cd 3D-Chiral-OUP
 conda env create -f environment.yml
 conda activate JaxCOUP
 ```
+Note: This installs a default JAX Version, for full support of your GPU follow the JAX installation guideline (https://docs.jax.dev/en/latest/installation.html).
 
 ### Key Dependencies
 - **JAX**: High-performance numerical computing with GPU acceleration
