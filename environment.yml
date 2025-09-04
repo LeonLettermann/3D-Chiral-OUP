@@ -6,6 +6,7 @@ dependencies:
   - diffrax=0.6.1
   - ipykernel=6.29.5
   - ipython=8.31.0
+  - notebook
   - jax=0.4.35
   - jaxlib=0.4.35
   - matplotlib=3.10.0

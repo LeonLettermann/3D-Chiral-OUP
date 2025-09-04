@@ -81,6 +81,7 @@ jupyter notebook Examples.ipynb
 import numpy as np
 import SimulationFunctions as sim_funcs
 import TheoreticalResults as theory_res
+import matplotlib.pyplot as plt
 
 # Define model parameters
 params = {
@@ -95,11 +96,19 @@ t_max, n_t = 100, 2001
 ts = np.linspace(0, t_max, n_t)
 
 # Run simulations
-results = sim_funcs.run_sims(params, ts, NSims=100, NCores=4)
+results = sim_funcs.run_sims(params, ts, NSims=5, NCores=1)
 
 # Compare with analytical predictions
 msd_theory = theory_res.MSD(params, ts)
 msd_simulation = np.mean(np.sum(results[:,:,3,:]**2, axis=2), axis=1)
+
+# Plot results
+plt.plot(ts, msd_theory, label='Theoretical MSD')
+plt.plot(ts, msd_simulation, label='Simulated MSD')
+plt.xlabel('Time')
+plt.ylabel('Mean Squared Displacement')
+plt.legend()
+plt.show()
 ```
 
 ## Model Details
