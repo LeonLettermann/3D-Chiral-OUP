@@ -44,8 +44,8 @@ def main() -> None:
     params = {
         "OU_k": 2.,#2., #0.2,
         "h": 0.1, #0.1, #0.3,
-        "Om0": 1.0,
-        "alpha": np.pi / 6,
+        "Om0": 0.1,
+        "alpha": 0.0*np.pi / 6,
         "N_particles": 2048,
         "R": 0.3,
         "L_box": 10.0,
