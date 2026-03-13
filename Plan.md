@@ -1,0 +1,80 @@
+Perfect — great constraints. I agree with this structure:
+- keep SimulationFunctions.py and Examples.ipynb untouched
+- add MultiParticleSimulationFunctions.py
+- add MultiExamples.ipynb
+- use harmonic overlap sterics
+Here’s the refined plan, plus a careful “challenge pass” on failure modes.
+Implementation Plan
+- New module: MultiParticleSimulationFunctions.py
+  - Add a dedicated many-particle simulator with JAX-native fixed-step Euler-Maruyama.
+  - Keep API simple and close to current style (dict params, array outputs).
+- Core functions to implement
+  - init_state(params, key)  
+    - Build initial Omega, n1, n2, r_unwrapped for N particles.
+    - Initialize positions on a simple cubic lattice + tiny random jitter to avoid overlaps.
+  - wrap_positions(r, L_box)  
+    - Return wrapped coordinates in [0, L_box).
+  - minimum_image(dr, L_box)  
+    - Apply periodic minimum-image displacement.
+  - harmonic_steric_forces(r_wrapped, R, L_box, k_rep)  
+    - All-pairs force using overlap law with cutoff sigma = 2R.
+  - step_em(state, key, params)  
+    - One timestep update:
+      - OU update for Omega
+      - orientation update (n1, n2)
+      - active drift + steric drift for r_unwrapped
+      - optional re-orthonormalization of n1, n2
+  - simulate_collective(params, key)  
+    - lax.scan over timesteps, save every save_every.
+  - run_collective_sims(params, n_sims, seed=0)  
+    - Batch independent realizations via vmap over keys.
+- Numerics choices
+  - Fixed dt and n_steps (faster, stable with JIT, predictable memory).
+  - Use float32 by default for speed.
+  - Keep both:
+    - r_unwrapped (for MSD)
+    - wrapped r on demand (for forces and density fields).
+- Observables (for MIPS diagnostics)
+  - msd_from_trajectories(r_unwrapped_saved)  
+    - Ensemble particle MSD vs time.
+  - density_variance_order(r_wrapped_saved, n_bins)  
+    - Bin into n_bins^3; compute Var(rho)/Mean(rho)^2 over time.
+    - This is a clean, simple density-order proxy for phase separation.
+  - Optional helper: snapshot cluster map via occupancy histogram (not full clustering yet).
+- New notebook: MultiExamples.ipynb
+  - Section 1: minimal run (single realization, many particles).
+  - Section 2: visualize 3D positions/snapshots.
+  - Section 3: plot MSD and density-order time series.
+  - Section 4: tiny parameter scan (e.g., density/persistence/noise) to show trends toward MIPS-like clustering.
+- Backward compatibility
+  - No edits to old files.
+  - New module imports independently.
+  - Existing single-particle workflow remains exactly as-is.
+Challenge Pass: likely problems + mitigations
+- O(N^2) force scaling
+  - Problem: dense all-pairs gets slow/heavy for large N.
+  - Mitigation: start with dense vectorized kernel (simple), but structure force function so we can swap to chunked/cell-list later without changing public API.
+- Memory blow-up from pairwise tensors
+  - Problem: storing full (N,N,3) intermediates can be expensive.
+  - Mitigation: target practical first range (N ~ 256–1024), use save_every subsampling, and avoid storing unnecessary per-step fields.
+- Integrator instability with stiff repulsion
+  - Problem: too-large dt with big k_rep causes explosions.
+  - Mitigation: choose conservative defaults and document a stability rule of thumb (dt * mu_t * k_rep << 1), plus sanity checks on max overlap.
+- Orientation drift (n1, n2 lose orthogonality)
+  - Problem: explicit stepping accumulates numerical drift.
+  - Mitigation: lightweight Gram-Schmidt re-orthonormalization every step (or every few steps if performance requires).
+- Boundary artifacts in MSD
+  - Problem: wrapped positions ruin displacement calculation.
+  - Mitigation: always compute MSD from unwrapped coordinates.
+- Singularity at zero distance
+  - Problem: exact coordinate coincidence makes rhat undefined.
+  - Mitigation: add small epsilon in norm and safe masking.
+- Initialization-induced force spikes
+  - Problem: random dense init causes huge overlaps.
+  - Mitigation: lattice initialization + jitter, and optional warmup with reduced activity.
+- JIT recompilation churn
+  - Problem: changing shapes/n_bins/N recompiles often.
+  - Mitigation: keep shape-defining args fixed per run and treat scan lengths/bin counts as compile-time constants per experiment block.
+- Density-order parameter ambiguity
+  - Problem: metric depends on bin size.
+  - Mitigation: expose n_bins, recommend a default and keep it fixed across comparisons; optionally report two bin scales.
