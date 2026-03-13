@@ -75,6 +75,9 @@ def main() -> None:
     jax.block_until_ready(result["r_wrapped"])
     t_sim_end = perf_counter()
     print(f"Simulation time: {t_sim_end - t_sim_start:.3f} s")
+    neighbor_overflow = bool(np.array(result["neighbor_overflow"]))
+    if neighbor_overflow:
+        print("WARNING: Neighbor list overflow detected. Increase max_neighbors or max_cell_occupancy.")
 
     t_post_start = perf_counter()
     ts = np.array(result["ts"])

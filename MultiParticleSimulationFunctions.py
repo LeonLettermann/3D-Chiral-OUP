@@ -10,6 +10,12 @@ import jax.numpy as jnp
 import jax.random as jr
 
 
+CELL_NEIGHBOR_OFFSETS = jnp.array(
+    [(dx, dy, dz) for dx in (-1, 0, 1) for dy in (-1, 0, 1) for dz in (-1, 0, 1)],
+    dtype=jnp.int32,
+)
+
+
 class SimulationState(NamedTuple):
     """State container for many-particle chiral OU dynamics."""
 
@@ -48,6 +54,29 @@ def _validate_and_cast_params(params: dict[str, float | int | bool]) -> dict[str
     casted["n_steps"] = int(casted["n_steps"])
     casted["save_every"] = int(casted.get("save_every", 1))
     casted["random_orientations"] = bool(casted.get("random_orientations", True))
+    casted["neighbor_skin"] = float(casted.get("neighbor_skin", 0.2 * (2.0 * float(casted["R"]))))
+    casted["neighbor_rebuild_interval"] = int(casted.get("neighbor_rebuild_interval", 10))
+
+    r_cut = 2.0 * float(casted["R"])
+    r_list = r_cut + float(casted["neighbor_skin"])
+    l_box = float(casted["L_box"])
+    n_cells = max(1, int(l_box // r_list))
+    n_total_cells = n_cells ** 3
+    expected_per_cell = float(casted["N_particles"]) / float(n_total_cells)
+    casted["max_cell_occupancy"] = int(
+        casted.get("max_cell_occupancy", max(8, int(jnp.ceil(4.0 * expected_per_cell))))
+    )
+
+    particle_volume = (4.0 / 3.0) * jnp.pi * (float(casted["R"]) ** 3)
+    expected_neighbors = (
+        float(casted["N_particles"]) / (l_box ** 3)
+        * (4.0 / 3.0)
+        * jnp.pi
+        * (r_list ** 3)
+    )
+    density_guard = max(1.0, float(expected_neighbors) * 3.0)
+    phi_guard = max(1.0, float(particle_volume * float(casted["N_particles"]) / (l_box ** 3)) * 180.0)
+    casted["max_neighbors"] = int(casted.get("max_neighbors", int(max(32.0, density_guard, phi_guard))))
 
     if casted["N_particles"] <= 0:
         raise ValueError("N_particles must be > 0.")
@@ -57,6 +86,14 @@ def _validate_and_cast_params(params: dict[str, float | int | bool]) -> dict[str
         raise ValueError("save_every must be > 0.")
     if casted["n_steps"] % casted["save_every"] != 0:
         raise ValueError("n_steps must be divisible by save_every.")
+    if casted["neighbor_skin"] <= 0.0:
+        raise ValueError("neighbor_skin must be > 0.")
+    if casted["neighbor_rebuild_interval"] <= 0:
+        raise ValueError("neighbor_rebuild_interval must be > 0.")
+    if casted["max_neighbors"] <= 0:
+        raise ValueError("max_neighbors must be > 0.")
+    if casted["max_cell_occupancy"] <= 0:
+        raise ValueError("max_cell_occupancy must be > 0.")
 
     return casted
 
@@ -169,6 +206,157 @@ def harmonic_steric_forces(
     return force
 
 
+def _build_dense_neighbor_list(
+    r_wrapped: jnp.ndarray,
+    l_box: float,
+    r_list: float,
+    max_neighbors: int,
+) -> tuple[jnp.ndarray, jnp.ndarray]:
+    n_particles = r_wrapped.shape[0]
+    idx = jnp.arange(n_particles, dtype=jnp.int32)
+
+    disp = r_wrapped[:, None, :] - r_wrapped[None, :, :]
+    disp = minimum_image_displacement(disp, l_box)
+    dist2 = jnp.sum(disp * disp, axis=-1)
+    valid = (dist2 < (r_list ** 2)) & (~jnp.eye(n_particles, dtype=bool))
+
+    candidate = jnp.where(valid, idx[None, :], n_particles)
+    sorted_candidate = jnp.sort(candidate, axis=1)
+    n_candidates = sorted_candidate.shape[1]
+    k = min(max_neighbors, n_candidates)
+
+    neighbors = -jnp.ones((n_particles, max_neighbors), dtype=jnp.int32)
+    neighbors = neighbors.at[:, :k].set(
+        jnp.where(sorted_candidate[:, :k] < n_particles, sorted_candidate[:, :k], -1)
+    )
+
+    if max_neighbors < n_candidates:
+        overflow = jnp.any(sorted_candidate[:, max_neighbors] < n_particles)
+    else:
+        overflow = jnp.array(False)
+
+    return neighbors.astype(jnp.int32), overflow
+
+
+def _build_cell_particles(
+    linear_cell_idx: jnp.ndarray,
+    n_total_cells: int,
+    max_cell_occupancy: int,
+) -> tuple[jnp.ndarray, jnp.ndarray]:
+    n_particles = linear_cell_idx.shape[0]
+    order = jnp.argsort(linear_cell_idx)
+    sorted_cells = linear_cell_idx[order]
+
+    cell_counts = jnp.bincount(sorted_cells, length=n_total_cells)
+    cell_starts = jnp.cumsum(cell_counts) - cell_counts
+
+    rank_in_cell = jnp.arange(n_particles, dtype=jnp.int32) - cell_starts[sorted_cells]
+    keep = rank_in_cell < max_cell_occupancy
+
+    cell_particles = -jnp.ones((n_total_cells, max_cell_occupancy), dtype=jnp.int32)
+    safe_rank = jnp.where(keep, rank_in_cell, max_cell_occupancy)
+    cell_particles = cell_particles.at[sorted_cells, safe_rank].set(order, mode="drop")
+    overflow = jnp.any(~keep)
+    return cell_particles, overflow
+
+
+def build_neighbor_list(
+    r_wrapped: jnp.ndarray,
+    l_box: float,
+    radius: float,
+    neighbor_skin: float,
+    max_neighbors: int,
+    max_cell_occupancy: int,
+) -> tuple[jnp.ndarray, jnp.ndarray]:
+    """Build a fixed-shape periodic Verlet neighbor list.
+
+    Returns:
+        neighbors: (N, max_neighbors) with -1 padding
+        overflow: scalar bool indicating truncated neighbors/cells
+    """
+    n_particles = r_wrapped.shape[0]
+    r_cut = 2.0 * radius
+    r_list = r_cut + neighbor_skin
+
+    n_cells = max(1, int(l_box // r_list))
+    if n_cells < 3:
+        return _build_dense_neighbor_list(
+            r_wrapped=r_wrapped,
+            l_box=l_box,
+            r_list=r_list,
+            max_neighbors=max_neighbors,
+        )
+
+    n_total_cells = n_cells ** 3
+    scaled = r_wrapped / l_box * float(n_cells)
+    cell_xyz = jnp.floor(scaled).astype(jnp.int32) % n_cells
+    linear_cell_idx = cell_xyz[:, 0] + n_cells * (cell_xyz[:, 1] + n_cells * cell_xyz[:, 2])
+
+    cell_particles, cell_overflow = _build_cell_particles(
+        linear_cell_idx=linear_cell_idx,
+        n_total_cells=n_total_cells,
+        max_cell_occupancy=max_cell_occupancy,
+    )
+
+    nbr_cells_xyz = (cell_xyz[:, None, :] + CELL_NEIGHBOR_OFFSETS[None, :, :]) % n_cells
+    nbr_cells_linear = (
+        nbr_cells_xyz[:, :, 0] + n_cells * (nbr_cells_xyz[:, :, 1] + n_cells * nbr_cells_xyz[:, :, 2])
+    )
+
+    candidate = cell_particles[nbr_cells_linear].reshape(n_particles, -1)
+    valid = candidate >= 0
+
+    safe_idx = jnp.where(valid, candidate, 0)
+    candidate_pos = r_wrapped[safe_idx]
+    disp = minimum_image_displacement(r_wrapped[:, None, :] - candidate_pos, l_box)
+    dist2 = jnp.sum(disp * disp, axis=-1)
+
+    self_mask = candidate != jnp.arange(n_particles, dtype=jnp.int32)[:, None]
+    within_list = valid & self_mask & (dist2 < (r_list ** 2))
+
+    masked_candidate = jnp.where(within_list, candidate, n_particles)
+    sorted_candidate = jnp.sort(masked_candidate, axis=1)
+    n_candidates = sorted_candidate.shape[1]
+    k = min(max_neighbors, n_candidates)
+
+    neighbors = -jnp.ones((n_particles, max_neighbors), dtype=jnp.int32)
+    neighbors = neighbors.at[:, :k].set(
+        jnp.where(sorted_candidate[:, :k] < n_particles, sorted_candidate[:, :k], -1)
+    )
+
+    if max_neighbors < n_candidates:
+        overflow_neighbors = jnp.any(sorted_candidate[:, max_neighbors] < n_particles)
+    else:
+        overflow_neighbors = jnp.array(False)
+    overflow = cell_overflow | overflow_neighbors
+    return neighbors.astype(jnp.int32), overflow
+
+
+def harmonic_steric_forces_from_neighbors(
+    r_wrapped: jnp.ndarray,
+    neighbors: jnp.ndarray,
+    radius: float,
+    l_box: float,
+    k_rep: float,
+    eps: float = 1e-12,
+) -> jnp.ndarray:
+    """Compute harmonic overlap steric forces from a fixed-shape neighbor list."""
+    valid = neighbors >= 0
+    safe_idx = jnp.where(valid, neighbors, 0)
+    nbr_pos = r_wrapped[safe_idx]
+
+    disp = minimum_image_displacement(r_wrapped[:, None, :] - nbr_pos, l_box)
+    dist = jnp.sqrt(jnp.sum(disp * disp, axis=-1) + eps)
+    sigma = 2.0 * radius
+    overlap = sigma - dist
+
+    active = valid & (overlap > 0.0)
+    inv_dist = jnp.where(active, 1.0 / dist, 0.0)
+    pair_strength = k_rep * overlap * inv_dist
+    force = jnp.sum(pair_strength[..., None] * disp, axis=1)
+    return force
+
+
 def _active_velocity(n1: jnp.ndarray, n2: jnp.ndarray, alpha: float) -> jnp.ndarray:
     return jnp.cos(alpha) * n1 + jnp.sin(alpha) * n2
 
@@ -177,6 +365,7 @@ def euler_maruyama_step(
     state: SimulationState,
     key: jnp.ndarray,
     params: dict[str, float | int | bool],
+    neighbors: jnp.ndarray,
 ) -> SimulationState:
     """One Euler-Maruyama update for interacting many-particle dynamics."""
     ou_k = float(params["OU_k"])
@@ -199,7 +388,13 @@ def euler_maruyama_step(
     n1_new, n2_new = orthonormalize_frames(n1_new, n2_new)
 
     r_wrapped = wrap_positions(state.r_unwrapped, l_box)
-    f_steric = harmonic_steric_forces(r_wrapped, radius=radius, l_box=l_box, k_rep=k_rep)
+    f_steric = harmonic_steric_forces_from_neighbors(
+        r_wrapped=r_wrapped,
+        neighbors=neighbors,
+        radius=radius,
+        l_box=l_box,
+        k_rep=k_rep,
+    )
     v_active = _active_velocity(n1_new, n2_new, alpha)
 
     r_new = state.r_unwrapped + (v_active + mu_t * f_steric) * dt
@@ -213,25 +408,76 @@ def euler_maruyama_step(
 
 
 def _scan_block(
-    carry: tuple[SimulationState, jnp.ndarray],
+    carry: tuple[SimulationState, jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray],
     _,
     params: dict[str, float | int | bool],
-) -> tuple[tuple[SimulationState, jnp.ndarray], tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]]:
-    state, key = carry
+) -> tuple[
+    tuple[SimulationState, jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray],
+    tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray],
+]:
+    state, key, neighbors, ref_wrapped, steps_since_rebuild, overflow_any = carry
     save_every = int(params["save_every"])
     l_box = float(params["L_box"])
+    radius = float(params["R"])
+    neighbor_skin = float(params["neighbor_skin"])
+    rebuild_interval = int(params["neighbor_rebuild_interval"])
+    max_neighbors = int(params["max_neighbors"])
+    max_cell_occupancy = int(params["max_cell_occupancy"])
+
+    half_skin_sq = (0.5 * neighbor_skin) ** 2
 
     key, block_key = jr.split(key)
     step_keys = jr.split(block_key, save_every)
 
-    state, _ = jax.lax.scan(
-        lambda st, subkey: (euler_maruyama_step(st, subkey, params), None),
-        state,
+    def _step_fn(
+        carry_step: tuple[SimulationState, jnp.ndarray, jnp.ndarray, jnp.ndarray],
+        subkey: jnp.ndarray,
+    ) -> tuple[tuple[SimulationState, jnp.ndarray, jnp.ndarray, jnp.ndarray], None]:
+        state_step, neighbors_step, ref_wrapped_step, steps_step = carry_step
+        wrapped_step = wrap_positions(state_step.r_unwrapped, l_box)
+        disp_since_rebuild = minimum_image_displacement(wrapped_step - ref_wrapped_step, l_box)
+        max_disp_sq = jnp.max(jnp.sum(disp_since_rebuild * disp_since_rebuild, axis=1))
+        interval_due = steps_step >= rebuild_interval
+        displacement_due = max_disp_sq > half_skin_sq
+        rebuild_due = interval_due | displacement_due
+
+        def _rebuild(_: None) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+            new_neighbors, overflow = build_neighbor_list(
+                r_wrapped=wrapped_step,
+                l_box=l_box,
+                radius=radius,
+                neighbor_skin=neighbor_skin,
+                max_neighbors=max_neighbors,
+                max_cell_occupancy=max_cell_occupancy,
+            )
+            return new_neighbors, wrapped_step, jnp.array(0, dtype=jnp.int32), overflow
+
+        def _keep(_: None) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+            return neighbors_step, ref_wrapped_step, steps_step, jnp.array(False)
+
+        neighbors_used, ref_used, steps_used, step_overflow = jax.lax.cond(
+            rebuild_due,
+            _rebuild,
+            _keep,
+            operand=None,
+        )
+
+        state_new = euler_maruyama_step(state_step, subkey, params, neighbors_used)
+        return (state_new, neighbors_used, ref_used, steps_used + 1), step_overflow
+
+    (state, neighbors, ref_wrapped, steps_since_rebuild), overflow_steps = jax.lax.scan(
+        _step_fn,
+        (state, neighbors, ref_wrapped, steps_since_rebuild),
         step_keys,
     )
+    overflow_any = overflow_any | jnp.any(overflow_steps)
 
     wrapped = wrap_positions(state.r_unwrapped, l_box)
-    return (state, key), (state.omega, state.r_unwrapped, wrapped)
+    return (state, key, neighbors, ref_wrapped, steps_since_rebuild, overflow_any), (
+        state.omega,
+        state.r_unwrapped,
+        wrapped,
+    )
 
 
 def simulate_collective(
@@ -267,10 +513,25 @@ def simulate_collective(
     state0 = initialize_state(casted, init_key)
 
     wrapped0 = wrap_positions(state0.r_unwrapped, l_box)
+    neighbors0, overflow0 = build_neighbor_list(
+        r_wrapped=wrapped0,
+        l_box=l_box,
+        radius=float(casted["R"]),
+        neighbor_skin=float(casted["neighbor_skin"]),
+        max_neighbors=int(casted["max_neighbors"]),
+        max_cell_occupancy=int(casted["max_cell_occupancy"]),
+    )
 
-    (state_final, _), (omega_blocks, r_unwrapped_blocks, r_wrapped_blocks) = jax.lax.scan(
+    (state_final, _, _, _, _, overflow_any), (omega_blocks, r_unwrapped_blocks, r_wrapped_blocks) = jax.lax.scan(
         lambda carry, x: _scan_block(carry, x, casted),
-        (state0, key),
+        (
+            state0,
+            key,
+            neighbors0,
+            wrapped0,
+            jnp.array(0, dtype=jnp.int32),
+            overflow0,
+        ),
         xs=None,
         length=n_blocks,
     )
@@ -288,6 +549,7 @@ def simulate_collective(
         "omega": omega,
         "r_unwrapped": r_unwrapped,
         "r_wrapped": r_wrapped,
+        "neighbor_overflow": overflow_any,
     }
 
 
