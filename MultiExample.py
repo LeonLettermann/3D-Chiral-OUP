@@ -50,11 +50,12 @@ def main() -> None:
 
     plot_snaps = True
     show_anim = True
+    rng_seed = 42
 
     params = {
         "OU_k": 1.,#2., #0.2,
         "h": 0.12, # 0.145, #0.1, #0.3,
-        "Om0": 0.3,
+        "Om0": 0.5,
         "alpha": np.pi / 6,
         "N_particles": 8000, # 2*2048,
         "R": 0.4,
@@ -83,7 +84,7 @@ def main() -> None:
     print(f"Initialization time: {t_init_end - t_init_start:.3f} s")
 
     t_sim_start = perf_counter()
-    result = multi_sim.simulate_collective(params, seed=0)
+    result = multi_sim.simulate_collective(params, seed=rng_seed)
     jax.block_until_ready(result["r_wrapped"])
     t_sim_end = perf_counter()
     print(f"Simulation time: {t_sim_end - t_sim_start:.3f} s")
