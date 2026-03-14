@@ -50,15 +50,21 @@ def main() -> None:
 
     plot_snaps = True
     show_anim = True
+    Load = False
     rng_seed = 42
+    simulation_load_path: str | None = None
+    # Example:
+    Load = True
+    simulation_load_path = "outputs/Chiral_MIPS_16000.npz"
+
     simulation_save_path: str | None = None
     # Example:
-    # simulation_save_path = "outputs/simulations/multi_run.npz"
+    # simulation_save_path = "outputs/Chiral_MIPS_16000.npz"
 
-    params = {
+    params8000 = {
         "OU_k": 1.,#2., #0.2,
         "h": 0.12, # 0.145, #0.1, #0.3,
-        "Om0": 0.5,
+        "Om0": 0.1,
         "alpha": np.pi / 6,
         "N_particles": 8000, # 2*2048,
         "R": 0.4,
@@ -71,9 +77,49 @@ def main() -> None:
         "random_orientations": True,
     }
 
+    params = {
+        "OU_k": 1.,#2., #0.2,
+        "h": 0.12, # 0.145, #0.1, #0.3,
+        "Om0": 0.1,
+        "alpha": np.pi / 6,
+        "N_particles": 16000, # 2*2048,
+        "R": 0.4,
+        "L_box": 20.1, # 13.0, 
+        "mu_t": 1.0,
+        "k_rep": 40.0,
+        "dt": 0.005,
+        "n_steps": 50000,
+        "save_every": 100,
+        "random_orientations": True,
+    }
+
+    t_init_end = perf_counter()
+    print(f"Initialization time: {t_init_end - t_init_start:.3f} s")
+
+    if Load:
+        if simulation_load_path is None:
+            raise ValueError("Load=True requires simulation_load_path to be set.")
+        t_load_start = perf_counter()
+        result, loaded_params = multi_sim.load_simulation_result(simulation_load_path)
+        jax.block_until_ready(result["r_wrapped"])
+        t_load_end = perf_counter()
+        print(f"Loaded simulation: {simulation_load_path}")
+        print(f"Load time: {t_load_end - t_load_start:.3f} s")
+        if loaded_params:
+            params = loaded_params
+    else:
+        t_sim_start = perf_counter()
+        result = multi_sim.simulate_collective(params, seed=rng_seed)
+        jax.block_until_ready(result["r_wrapped"])
+        t_sim_end = perf_counter()
+        print(f"Simulation time: {t_sim_end - t_sim_start:.3f} s")
+
     print("Helical radius: ", np.sin(params["alpha"]) / params["Om0"])
-    print("decorelation time: ", 1/(-decay_eigval_units(params)))
-    print("Peclet number: ", (np.cos(params["alpha"]) / (-decay_eigval_units(params) * params["R"])))
+    print("decorelation time: ", 1 / (-decay_eigval_units(params)))
+    print(
+        "Peclet number: ",
+        (np.cos(params["alpha"]) / (-decay_eigval_units(params) * params["R"])),
+    )
 
     phi = (
         params["N_particles"]
@@ -83,19 +129,12 @@ def main() -> None:
         / (params["L_box"] ** 3)
     )
     print(f"Approximate volume fraction phi = {phi:.4f}")
-    t_init_end = perf_counter()
-    print(f"Initialization time: {t_init_end - t_init_start:.3f} s")
 
-    t_sim_start = perf_counter()
-    result = multi_sim.simulate_collective(params, seed=rng_seed)
-    jax.block_until_ready(result["r_wrapped"])
-    t_sim_end = perf_counter()
-    print(f"Simulation time: {t_sim_end - t_sim_start:.3f} s")
-    neighbor_overflow = bool(np.array(result["neighbor_overflow"]))
+    neighbor_overflow = bool(np.array(result.get("neighbor_overflow", False)))
     if neighbor_overflow:
         print("WARNING: Neighbor list overflow detected. Increase max_neighbors or max_cell_occupancy.")
 
-    if simulation_save_path is not None:
+    if (simulation_save_path is not None) and (not Load):
         save_path = multi_sim.save_simulation_result(
             result=result,
             params=params,
@@ -108,10 +147,13 @@ def main() -> None:
     r_unwrapped = np.array(result["r_unwrapped"])
     r_wrapped = np.array(result["r_wrapped"])
 
+    n_density_bins = 10
+
+
     msd = np.array(multi_sim.msd_from_trajectories(result["r_unwrapped"]))
     density_order = np.array(
         multi_sim.density_variance_order_parameter(
-            result["r_wrapped"], l_box=params["L_box"], n_bins=8
+            result["r_wrapped"], l_box=params["L_box"], n_bins=n_density_bins
         )
     )
     omega_mean_hat = np.array(multi_sim.mean_angular_velocity_unit_vector(result["omega"]))
@@ -121,7 +163,6 @@ def main() -> None:
         )
     )
 
-    n_density_bins = 6
     local_phi, counts = local_packing_fraction_per_particle(
         r_wrapped=r_wrapped,
         l_box=params["L_box"],

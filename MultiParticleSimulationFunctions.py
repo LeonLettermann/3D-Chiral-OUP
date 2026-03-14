@@ -698,3 +698,36 @@ def save_simulation_result(
 
     np.savez_compressed(final_path, **save_payload)
     return final_path
+
+
+def load_simulation_result(
+    input_path: Path | str,
+) -> tuple[dict[str, jnp.ndarray], dict[str, float | int | bool]]:
+    """Load simulation arrays and params from a compressed NPZ file.
+
+    Args:
+        input_path: Path to a file created by ``save_simulation_result``.
+
+    Returns:
+        A tuple ``(result, params)`` where:
+        - ``result`` contains all saved arrays except ``params_json`` as JAX arrays.
+        - ``params`` is parsed from ``params_json`` if present, else an empty dict.
+    """
+
+    path = Path(input_path)
+    with np.load(path, allow_pickle=False) as data:
+        result: dict[str, jnp.ndarray] = {
+            key: jnp.asarray(data[key]) for key in data.files if key != "params_json"
+        }
+
+        if "params_json" in data.files:
+            params_raw = data["params_json"]
+            if isinstance(params_raw, np.ndarray):
+                params_text = params_raw.item()
+            else:
+                params_text = params_raw
+            params = json.loads(str(params_text))
+        else:
+            params = {}
+
+    return result, params
