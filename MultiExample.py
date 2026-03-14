@@ -51,6 +51,9 @@ def main() -> None:
     plot_snaps = True
     show_anim = True
     rng_seed = 42
+    simulation_save_path: str | None = None
+    # Example:
+    # simulation_save_path = "outputs/simulations/multi_run.npz"
 
     params = {
         "OU_k": 1.,#2., #0.2,
@@ -91,6 +94,14 @@ def main() -> None:
     neighbor_overflow = bool(np.array(result["neighbor_overflow"]))
     if neighbor_overflow:
         print("WARNING: Neighbor list overflow detected. Increase max_neighbors or max_cell_occupancy.")
+
+    if simulation_save_path is not None:
+        save_path = multi_sim.save_simulation_result(
+            result=result,
+            params=params,
+            output_path=simulation_save_path,
+        )
+        print(f"Saved simulation arrays: {save_path}")
 
     t_post_start = perf_counter()
     ts = np.array(result["ts"])

@@ -3,11 +3,14 @@
 
 from __future__ import annotations
 
+import json
 from typing import NamedTuple
+from pathlib import Path
 
 import jax
 import jax.numpy as jnp
 import jax.random as jr
+import numpy as np
 
 
 CELL_NEIGHBOR_OFFSETS = jnp.array(
@@ -654,3 +657,44 @@ def angular_velocity_polar_order_parameter(
     if om0 is None:
         return magnitude
     return magnitude / jnp.clip(jnp.asarray(om0), a_min=eps)
+
+
+def save_simulation_result(
+    result: dict[str, jnp.ndarray],
+    params: dict[str, float | int | bool],
+    output_path: Path | str,
+) -> Path:
+    """Save a simulation result to a compressed NPZ file.
+
+    If the target path already exists, this function appends an incrementing
+    suffix before the file extension (e.g., ``run_1.npz``, ``run_2.npz``).
+
+    Args:
+        result: Simulation result dictionary returned by ``simulate_collective``
+            or ``run_collective_sims``.
+        params: Parameter dictionary used for the simulation.
+        output_path: Desired output file path.
+
+    Returns:
+        The final output path that was written.
+    """
+
+    path = Path(output_path)
+    if path.suffix == "":
+        path = path.with_suffix(".npz")
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    final_path = path
+    counter = 1
+    while final_path.exists():
+        final_path = path.with_name(f"{path.stem}_{counter}{path.suffix}")
+        counter += 1
+
+    save_payload: dict[str, np.ndarray | str] = {
+        key: np.asarray(value) for key, value in result.items()
+    }
+    save_payload["params_json"] = json.dumps(params)
+
+    np.savez_compressed(final_path, **save_payload)
+    return final_path
